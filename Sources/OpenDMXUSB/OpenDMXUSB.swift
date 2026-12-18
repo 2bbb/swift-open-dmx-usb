@@ -122,15 +122,16 @@ public final class OpenDMXUSB: @unchecked Sendable {
         }
     }
 
-    /// With autoReconnect, a missing adapter starts a retry cycle instead of throwing.
-    public func open(port path: String, framesPerSecond: Int = 40, autoReconnect: Bool = false) throws {
+    /// By default, wait for the selected serial-numbered FTDI adapter and reconnect after a disconnect.
+    /// Pass false for manual connections or other callout naming schemes.
+    public func open(port path: String, framesPerSecond: Int = 40, autoReconnect: Bool = true) throws {
         let device = try autoReconnect ? USBDevice(path: path) : nil
         try start(framesPerSecond: framesPerSecond, autoReconnect: autoReconnect) {
             try SerialPort(path: path, device: device)
         }
     }
 
-    func start(framesPerSecond: Int, autoReconnect: Bool = false,
+    func start(framesPerSecond: Int, autoReconnect: Bool,
                makePort: @escaping () throws -> SerialPort) throws {
         guard (1...44).contains(framesPerSecond) else { throw DMXError.invalidFrameRate }
         try queue.sync {

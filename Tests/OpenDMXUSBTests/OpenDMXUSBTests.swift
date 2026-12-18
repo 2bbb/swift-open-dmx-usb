@@ -19,7 +19,7 @@ final class OpenDMXUSBTests: XCTestCase {
 
     private func start(_ dmx: OpenDMXUSB) throws -> Int32 {
         let (master, slave) = try terminal()
-        try dmx.start(framesPerSecond: 40) { SerialPort(owning: slave) }
+        try dmx.start(framesPerSecond: 40, autoReconnect: false) { SerialPort(owning: slave) }
         return master
     }
 
@@ -165,7 +165,7 @@ final class OpenDMXUSBTests: XCTestCase {
             throw DMXError.serial("open", EBUSY)
         }
         XCTAssertEqual(dmx.status, .reconnecting)
-        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.other")) {
+        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.usbserial-OTHER")) {
             XCTAssertEqual($0 as? DMXError, .alreadyOpen)
         }
         XCTAssertThrowsError(try dmx.close(blackout: true))
@@ -177,15 +177,20 @@ final class OpenDMXUSBTests: XCTestCase {
 
     func testAutomaticPortSelectionRequiresMatchingFTDIIdentity() throws {
         let dmx = OpenDMXUSB()
-        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.bluetooth", autoReconnect: true))
+        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.bluetooth"))
         let path = "/dev/cu.usbserial-" + UUID().uuidString
         let device = try USBDevice(path: path)
         XCTAssertTrue(device.matches(vendor: 0x0403, product: 0x6001, serial: device.serial))
         XCTAssertFalse(device.matches(vendor: 0x0403, product: 0x6001, serial: "OTHER"))
         XCTAssertFalse(device.matches(vendor: 0x0403, product: 0x6010, serial: device.serial))
-        try dmx.open(port: path, autoReconnect: true)
+        try dmx.open(port: path)
         XCTAssertEqual(dmx.status, .reconnecting)
         try dmx.close()
         XCTAssertEqual(dmx.status, .closed)
+
+        XCTAssertThrowsError(try dmx.open(port: path, autoReconnect: false)) {
+            XCTAssertEqual($0 as? DMXError, .serial("open", ENOENT))
+        }
+        guard case .failed = dmx.status else { return XCTFail("Manual mode must not retry") }
     }
 }

@@ -20,7 +20,7 @@ In Xcode, add `https://github.com/2bbb/swift-open-dmx-usb.git` as a package depe
 In a Swift package, add this entry to the package's `dependencies` array.
 
 ```swift
-.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.2.0")
+.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.3.0")
 ```
 
 Add the product to your target's `dependencies` array.
@@ -44,7 +44,7 @@ final class Lighting {
     func start(port: String) throws {
         try dmx.set([32, 0, 0], startingAt: 1)
         dmx.onStatusChange = { status in print(status) }
-        try dmx.open(port: port, framesPerSecond: 40, autoReconnect: true)
+        try dmx.open(port: port)
     }
 
     func update(green: UInt8) throws {
@@ -67,13 +67,13 @@ The sender uses 250,000 baud, 8N2, a break, a mark after break, start code 0 and
 
 ## Automatic reconnection
 
-Set `autoReconnect: true` only for a verified `/dev/cu.usbserial-<serial>` adapter. Each attempt checks that exact path, FTDI USB IDs `0403:6001`, and the matching USB serial number. Use manual mode for other naming schemes. FTDI IDs alone do not identify a DMX interface.
+Automatic reconnection is enabled by default starting in 0.3.0. Use a verified `/dev/cu.usbserial-<serial>` adapter. Each attempt checks that exact path, FTDI USB IDs `0403:6001`, and the matching USB serial number. Pass `autoReconnect: false` for other naming schemes or to keep the 0.2.0 default. FTDI IDs alone do not identify a DMX interface.
 
 - If the adapter is absent, busy or mismatched, `open` returns while the sender waits. It retries after 0.5, 1, 2 and then 5 seconds, repeating at 5 seconds until successful. An interrupted output follows the same schedule. After detected system sleep the sender reopens the port before the next frame.
 - The first frame uses the latest levels, including edits made offline. For a dark restart, set `dmx.blackout = true` before connecting or while waiting. A final blackout on close does not change this setting.
 - `close()` cancels pending retries. If a final blackout cannot be sent, `close(blackout: true)` still stops retries and throws. Close before switching ports.
 - `dmx.onStatusChange` delivers changes on a separate serial queue. Use the main actor for UI updates. Handle the new `.connecting` and `.reconnecting` cases in exhaustive switches. `.transmitting` means the first host write and drain completed. Check `dmx.lastError` during retries or after `.failed`. A successful frame or explicit close clears it.
-- With the default `autoReconnect: false`, call `open` again after a failure. Inspect the log with `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'`.
+- With `autoReconnect: false`, call `open` again after a failure. Inspect the log with `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'`.
 
 ## Verification
 

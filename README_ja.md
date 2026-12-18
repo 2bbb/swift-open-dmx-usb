@@ -20,7 +20,7 @@ Xcodeではパッケージの依存先として `https://github.com/2bbb/swift-o
 Swift Packageから使う場合は、パッケージの `dependencies` 配列に次の項目を追加します。
 
 ```swift
-.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.2.0")
+.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.3.0")
 ```
 
 利用側ターゲットの `dependencies` 配列には次の項目を追加します。
@@ -44,7 +44,7 @@ final class Lighting {
     func start(port: String) throws {
         try dmx.set([32, 0, 0], startingAt: 1)
         dmx.onStatusChange = { status in print(status) }
-        try dmx.open(port: port, framesPerSecond: 40, autoReconnect: true)
+        try dmx.open(port: port)
     }
 
     func update(green: UInt8) throws {
@@ -67,13 +67,13 @@ final class Lighting {
 
 ## 自動再接続
 
-`autoReconnect: true` は、機器を特定済みの `/dev/cu.usbserial-<シリアル番号>` で使用します。毎回、指定パス、FTDIのUSB ID `0403:6001`、USBシリアル番号の一致を確認します。別の命名方式では手動接続を使用してください。FTDIのIDだけではDMX機器を特定できません。
+0.3.0から自動再接続は既定で有効です。機器を特定済みの `/dev/cu.usbserial-<シリアル番号>` を指定してください。毎回、指定パス、FTDIのUSB ID `0403:6001`、USBシリアル番号の一致を確認します。別の命名方式を使う場合や、0.2.0の手動接続を維持する場合は `autoReconnect: false` を指定します。FTDIのIDだけではDMX機器を特定できません。
 
 - 未接続、使用中、機器不一致の場合、`open` は接続待ちの状態で戻ります。0.5秒、1秒、2秒、以後5秒間隔で再試行します。送信中の切断も同じ間隔で再試行します。スリープを検出した場合は次の送信前にポートを開き直します。
 - 復帰直後から切断中の変更を含む最新値を送ります。暗転状態で復帰させるには接続前か接続待ちの間に `dmx.blackout = true` を設定します。終了時に全ゼロを送る操作はこの設定を変更しません。
 - `close()` で再試行を取り消します。`close(blackout: true)` で最後の全ゼロを送れない場合も再試行を停止し、エラーを返します。別のポートへ切り替える前に一度閉じます。
 - `dmx.onStatusChange` は別の直列キューで状態変化を順に通知します。UI更新はメインアクターで行ってください。状態を網羅するswitchには `.connecting` と `.reconnecting` を追加します。`.transmitting` は初回フレームのホスト側送信処理が完了したことを示します。再試行中や `.failed` 時は `dmx.lastError` で原因を確認できます。送信成功時か明示的に閉じたときにクリアされます。
-- 既定の `autoReconnect: false` では失敗後に `open` を呼び直します。ログは `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'` で確認できます。
+- `autoReconnect: false` では失敗後に `open` を呼び直します。ログは `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'` で確認できます。
 
 ## 検証
 
