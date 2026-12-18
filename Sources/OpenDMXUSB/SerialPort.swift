@@ -10,15 +10,18 @@ final class SerialPort {
         fd = descriptor
     }
 
-    convenience init(path: String) throws {
+    convenience init(path: String, device: USBDevice? = nil) throws {
         let prefix = "/dev/cu."
         guard path.hasPrefix(prefix), path.count > prefix.count,
               !path.dropFirst(prefix.count).contains("/"), !path.utf8.contains(0) else {
             throw DMXError.invalidPort
         }
+        let attachment = try device?.attachment()
         let fd = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { throw DMXError.serial("open", errno) }
         self.init(owning: fd)
+        // A hot swap between lookup and open must not configure a replacement.
+        guard try device?.attachment() == attachment else { throw DMXError.deviceMismatch }
         var info = stat()
         try check(fstat(fd, &info), "fstat")
         guard info.st_mode & S_IFMT == S_IFCHR else { throw DMXError.invalidPort }

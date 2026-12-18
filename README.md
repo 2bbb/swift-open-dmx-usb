@@ -20,7 +20,7 @@ In Xcode, add `https://github.com/2bbb/swift-open-dmx-usb.git` as a package depe
 In a Swift package, add this entry to the package's `dependencies` array.
 
 ```swift
-.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.1.0")
+.package(url: "https://github.com/2bbb/swift-open-dmx-usb.git", from: "0.2.0")
 ```
 
 Add the product to your target's `dependencies` array.
@@ -33,7 +33,7 @@ Add the product to your target's `dependencies` array.
 
 Call `try OpenDMXUSB.availablePorts()` and identify your adapter by its serial number or by unplugging and reconnecting it. The list includes unrelated devices. Close any other app using the port.
 
-This example assumes an RGB fixture on channels 1–3. Keep the `Lighting` instance alive for the duration of the show. Opening the port starts output immediately, with all unspecified channels initially at zero.
+This example assumes an RGB fixture on channels 1–3. Keep the `Lighting` instance alive for the duration of the show. Output starts when the adapter connects, with all unspecified channels initially at zero.
 
 ```swift
 import OpenDMXUSB
@@ -43,7 +43,8 @@ final class Lighting {
 
     func start(port: String) throws {
         try dmx.set([32, 0, 0], startingAt: 1)
-        try dmx.open(port: port, framesPerSecond: 40)
+        dmx.onStatusChange = { status in print(status) }
+        try dmx.open(port: port, framesPerSecond: 40, autoReconnect: true)
     }
 
     func update(green: UInt8) throws {
@@ -61,15 +62,26 @@ final class Lighting {
 - Channels are numbered 1–512. Values are `UInt8` (0–255). A range update either fits completely or throws without changing any levels.
 - Set `dmx.blackout = true` to keep transmitting zeros. Set it to `false` to restore the latest levels, including changes made during blackout.
 - `try dmx.close()` waits for the current frame and closes the port. Pass `blackout: true` to send a final zero frame first. Reopening preserves levels and the blackout setting. Opening and closing are synchronous, so keep them out of real-time callbacks.
-- If transmission fails, output stops and `dmx.status` becomes `.failed(let message)`. Reconnect the adapter and call `open` again. Inspect recent errors with `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'`.
 
 The sender uses 250,000 baud, 8N2, a break, a mark after break, start code 0 and 512 data slots. The requested rate is 1–44 fps (default 40). USB latency and host scheduling affect the actual rate.
+
+## Automatic reconnection
+
+Set `autoReconnect: true` only for a verified `/dev/cu.usbserial-<serial>` adapter. Each attempt checks that exact path, FTDI USB IDs `0403:6001`, and the matching USB serial number. Use manual mode for other naming schemes. FTDI IDs alone do not identify a DMX interface.
+
+- If the adapter is absent, busy or mismatched, `open` returns while the sender waits. It retries after 0.5, 1, 2 and then 5 seconds, repeating at 5 seconds until successful. An interrupted output follows the same schedule. After detected system sleep the sender reopens the port before the next frame.
+- The first frame uses the latest levels, including edits made offline. For a dark restart, set `dmx.blackout = true` before connecting or while waiting. A final blackout on close does not change this setting.
+- `close()` cancels pending retries. If a final blackout cannot be sent, `close(blackout: true)` still stops retries and throws. Close before switching ports.
+- `dmx.onStatusChange` delivers changes on a separate serial queue. Use the main actor for UI updates. Handle the new `.connecting` and `.reconnecting` cases in exhaustive switches. `.transmitting` means the first host write and drain completed. Check `dmx.lastError` during retries or after `.failed`. A successful frame or explicit close clears it.
+- With the default `autoReconnect: false`, call `open` again after a failure. Inspect the log with `log show --last 5m --predicate 'subsystem == "OpenDMXUSB"'`.
 
 ## Verification
 
 Run `swift test` without an adapter. The tests use a pseudo-terminal to check frame contents, continuous output, blackout, disconnect and recovery.
 
-A hardware test confirmed reception with changing values on channels 1–30. Electrical timing and the effective frame rate were not measured.
+The tests also simulate sleep and verify that closing cancels retries. Physical hotplug and sleep recovery have not been verified.
+
+A hardware test with 0.1.0 confirmed reception with changing values on channels 1–30. Electrical timing and the effective frame rate were not measured.
 
 ## Dependencies and license
 

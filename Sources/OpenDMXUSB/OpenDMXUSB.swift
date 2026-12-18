@@ -3,11 +3,14 @@ import OSLog
 
 public enum DMXError: LocalizedError, Equatable, Sendable {
     case invalidPort, invalidFrameRate, invalidChannelRange, alreadyOpen, notOpen
+    case invalidReconnectPort, deviceMismatch
     case serial(String, Int32)
 
     public var errorDescription: String? {
         switch self {
         case .invalidPort: return "Expected a /dev/cu.* serial port."
+        case .invalidReconnectPort: return "Automatic reconnect requires /dev/cu.usbserial-<USB serial number>."
+        case .deviceMismatch: return "The selected port does not match the expected FTDI device."
         case .invalidFrameRate: return "Frame rate must be 1...44 fps."
         case .invalidChannelRange: return "The entire update must fit within channels 1...512."
         case .alreadyOpen: return "Close the current DMX port first."
@@ -21,7 +24,7 @@ public enum DMXError: LocalizedError, Equatable, Sendable {
 /// Continuous output for one ENTTEC Open DMX USB. Retain this object while transmitting.
 public final class OpenDMXUSB: @unchecked Sendable {
     public enum Status: Equatable, Sendable {
-        case closed, transmitting, failed(String)
+        case closed, connecting, transmitting, reconnecting, failed(String)
     }
 
     private static let zeros = [UInt8](repeating: 0, count: 513)
@@ -29,18 +32,57 @@ public final class OpenDMXUSB: @unchecked Sendable {
 
     // Only the queue touches the port and timer. Never hold the lock across USB I/O.
     private let queue = DispatchQueue(label: "OpenDMXUSB.output", qos: .userInitiated)
-    private var port: SerialPort?
-    private var timer: DispatchSourceTimer?
+    private let notifications = DispatchQueue(label: "OpenDMXUSB.status")
+    private var session: Session?
+
+    // Each open owns its own timer. Queued work cannot inherit a later session's port.
+    private final class Session {
+        let timer: DispatchSourceTimer
+        let interval: DispatchTimeInterval
+        let autoReconnect: Bool
+        let makePort: () throws -> SerialPort
+        var port: SerialPort?
+        var retryIndex = 0
+        var lastTick: ClockSample?
+
+        init(queue: DispatchQueue, fps: Int, autoReconnect: Bool,
+             makePort: @escaping () throws -> SerialPort) {
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            interval = .nanoseconds(1_000_000_000 / fps)
+            self.autoReconnect = autoReconnect
+            self.makePort = makePort
+        }
+    }
+
+    struct ClockSample {
+        var continuous = ContinuousClock.now
+        var awake = SuspendingClock.now
+
+        func slept(since previous: ClockSample) -> Bool {
+            let elapsed = previous.continuous.duration(to: continuous)
+            return elapsed - previous.awake.duration(to: awake) > .milliseconds(100)
+        }
+    }
 
     private let lock = NSLock()
     private var state = Status.closed
+    private var handler: (@Sendable (Status) -> Void)?
+    private var errorMessage: String?
     private var masked = false
     private var frame = zeros // Index 0 is always the DMX start code.
 
-    public init() {}
+    private let sampleClocks: () -> ClockSample
+
+    public convenience init() {
+        self.init(sampleClocks: { ClockSample() })
+    }
+
+    init(sampleClocks: @escaping () -> ClockSample) {
+        self.sampleClocks = sampleClocks
+    }
 
     deinit {
-        timer?.cancel()
+        session?.timer.cancel()
     }
 
     /// All macOS callout ports, including devices unrelated to DMX.
@@ -50,6 +92,15 @@ public final class OpenDMXUSB: @unchecked Sendable {
     }
 
     public var status: Status { lock.withLock { state } }
+
+    /// Most recent connection failure, cleared by a successful frame or explicit close.
+    public var lastError: String? { lock.withLock { errorMessage } }
+
+    /// Changes are delivered in order on a separate serial queue. Capture owners weakly.
+    public var onStatusChange: (@Sendable (Status) -> Void)? {
+        get { lock.withLock { handler } }
+        set { lock.withLock { handler = newValue } }
+    }
 
     /// Mask all channels on subsequent frames without losing stored levels.
     public var blackout: Bool {
@@ -71,73 +122,125 @@ public final class OpenDMXUSB: @unchecked Sendable {
         }
     }
 
-    /// Starts refreshing immediately with the stored levels (initially all zero).
-    public func open(port path: String, framesPerSecond: Int = 40) throws {
-        try start(framesPerSecond: framesPerSecond) { try SerialPort(path: path) }
+    /// With autoReconnect, a missing adapter starts a retry cycle instead of throwing.
+    public func open(port path: String, framesPerSecond: Int = 40, autoReconnect: Bool = false) throws {
+        let device = try autoReconnect ? USBDevice(path: path) : nil
+        try start(framesPerSecond: framesPerSecond, autoReconnect: autoReconnect) {
+            try SerialPort(path: path, device: device)
+        }
     }
 
-    func start(framesPerSecond: Int, makePort: () throws -> SerialPort) throws {
+    func start(framesPerSecond: Int, autoReconnect: Bool = false,
+               makePort: @escaping () throws -> SerialPort) throws {
         guard (1...44).contains(framesPerSecond) else { throw DMXError.invalidFrameRate }
         try queue.sync {
-            guard port == nil else { throw DMXError.alreadyOpen }
-            do {
-                port = try makePort()
-            } catch {
-                fail(error)
-                throw error
+            guard session == nil else { throw DMXError.alreadyOpen }
+            let current = Session(queue: queue, fps: framesPerSecond,
+                                  autoReconnect: autoReconnect, makePort: makePort)
+            session = current
+            current.timer.setEventHandler { [weak self, weak current] in
+                guard let self, let current, self.session === current else { return }
+                self.refresh(current)
             }
-            let source = DispatchSource.makeTimerSource(queue: queue)
-            let interval = DispatchTimeInterval.nanoseconds(1_000_000_000 / framesPerSecond)
-            source.setEventHandler { [weak self] in self?.refresh(interval: interval) }
-            timer = source
-            lock.withLock { state = .transmitting }
-            source.schedule(deadline: .now())
-            source.activate()
-            logger.info("DMX output started at up to \(framesPerSecond) fps")
+            current.timer.activate()
+            transition(to: .connecting)
+            do {
+                current.port = try makePort()
+                current.timer.schedule(deadline: .now())
+            } catch {
+                if !recover(current, from: error) { throw error }
+            }
         }
     }
 
-    private func refresh(interval: DispatchTimeInterval) {
-        guard let port else { return }
-        let next = DispatchTime.now() + interval
-        let snapshot = lock.withLock { masked ? Self.zeros : frame }
+    private func refresh(_ current: Session) {
         do {
+            let now = sampleClocks()
+            if current.autoReconnect, let last = current.lastTick, now.slept(since: last) {
+                current.port = nil
+                transition(to: .reconnecting)
+                logger.info("Reopening DMX port after system sleep")
+            }
+            current.lastTick = now
+            if current.port == nil { current.port = try current.makePort() }
+            guard let port = current.port else { return }
+            let next = DispatchTime.now() + current.interval
+            let snapshot = lock.withLock { masked ? Self.zeros : frame }
             try port.send(snapshot)
-            // Schedule from this frame's start. Never queue missed frames.
-            timer?.schedule(deadline: next)
+            if status != .transmitting {
+                current.retryIndex = 0
+                transition(to: .transmitting)
+                logger.info("First DMX frame sent")
+            }
+            current.timer.schedule(deadline: next)
         } catch {
-            fail(error)
+            _ = recover(current, from: error)
         }
     }
 
-    /// Wait for any frame in flight. Optionally send a final zero frame before releasing the port.
+    /// Stop retries even if the optional final blackout cannot be sent.
     public func close(blackout: Bool = false) throws {
         try queue.sync {
-            guard let port else {
-                if blackout { throw DMXError.notOpen }
-                return
-            }
-            do {
-                if blackout { try port.send(Self.zeros) }
-                stop(.closed)
+            defer {
+                stop()
+                transition(to: .closed)
                 logger.info("DMX output closed")
-            } catch {
-                fail(error)
-                throw error
+            }
+            if blackout {
+                guard let port = session?.port else { throw DMXError.notOpen }
+                try port.send(Self.zeros)
             }
         }
     }
 
-    private func fail(_ error: Error) {
-        let message = error.localizedDescription
-        stop(.failed(message))
-        logger.error("DMX output stopped: \(message, privacy: .public)")
+    private func stop() {
+        session?.timer.cancel()
+        session?.port = nil
+        session = nil
     }
 
-    private func stop(_ status: Status) {
-        timer?.cancel()
-        timer = nil
-        port = nil
-        lock.withLock { state = status }
+    private func recover(_ current: Session, from error: Error) -> Bool {
+        let message = error.localizedDescription
+        // An unplugged driver can report different errors during BREAK, write or drain.
+        let duringOutput = current.port != nil
+        current.port = nil
+        guard current.autoReconnect, duringOutput || (error as? DMXError)?.canRetry == true else {
+            stop()
+            transition(to: .failed(message), error: message)
+            logger.error("DMX output stopped: \(message, privacy: .public)")
+            return false
+        }
+        let delays = [500, 1_000, 2_000, 5_000]
+        let delay = delays[current.retryIndex]
+        // Limit repeated log entries while an adapter is absent for a long time.
+        if current.retryIndex < delays.count - 1 || lastError != message {
+            logger.notice("DMX retry in \(delay) ms: \(message, privacy: .public)")
+        }
+        current.retryIndex = min(current.retryIndex + 1, delays.count - 1)
+        transition(to: .reconnecting, error: message)
+        current.timer.schedule(deadline: .now() + .milliseconds(delay))
+        return true
+    }
+
+    private func transition(to newState: Status, error: String? = nil) {
+        let callback = lock.withLock { () -> (@Sendable (Status) -> Void)? in
+            errorMessage = error
+            guard state != newState else { return nil }
+            state = newState
+            return handler
+        }
+        if let callback { notifications.async { callback(newState) } }
+    }
+}
+
+private extension DMXError {
+    var canRetry: Bool {
+        switch self {
+        case .deviceMismatch: return true
+        case let .serial(_, code):
+            return [ENOENT, ENODEV, ENXIO, EIO, EBUSY, EAGAIN, EINTR, ETIMEDOUT,
+                    EBADF, EPIPE, ENOTTY].contains(code)
+        default: return false
+        }
     }
 }

@@ -4,7 +4,7 @@ import XCTest
 
 final class OpenDMXUSBTests: XCTestCase {
     // Exercise the actual BREAK, write and drain loop without opening any USB device.
-    private func start(_ dmx: OpenDMXUSB) throws -> Int32 {
+    private func terminal() throws -> (master: Int32, slave: Int32) {
         var master: Int32 = -1
         var slave: Int32 = -1
         var options = termios()
@@ -14,6 +14,11 @@ final class OpenDMXUSBTests: XCTestCase {
         }
         // Match the nonblocking callout descriptor used by SerialPort(path:).
         XCTAssertEqual(fcntl(slave, F_SETFL, O_NONBLOCK), 0)
+        return (master, slave)
+    }
+
+    private func start(_ dmx: OpenDMXUSB) throws -> Int32 {
+        let (master, slave) = try terminal()
         try dmx.start(framesPerSecond: 40) { SerialPort(owning: slave) }
         return master
     }
@@ -73,12 +78,114 @@ final class OpenDMXUSBTests: XCTestCase {
         _ = try readFrame(master)
         Darwin.close(master)
         let deadline = ContinuousClock.now + .seconds(1)
-        while dmx.status == .transmitting && ContinuousClock.now < deadline { usleep(1_000) }
+        while ContinuousClock.now < deadline {
+            if case .failed = dmx.status { break }
+            usleep(1_000)
+        }
         guard case .failed = dmx.status else { return XCTFail("Missing disconnect error") }
         XCTAssertThrowsError(try dmx.close(blackout: true))
+        XCTAssertEqual(dmx.status, .closed)
         let next = try start(dmx)
         defer { Darwin.close(next) }
         _ = try readFrame(next)
         try dmx.close()
+    }
+
+    func testStartupRetryAndHotplugUseLatestLevels() throws {
+        let dmx = OpenDMXUSB()
+        let first = try terminal()
+        let second = try terminal()
+        defer { Darwin.close(second.master) }
+        let connected = DispatchSemaphore(value: 0)
+        let retrying = DispatchSemaphore(value: 0)
+        dmx.onStatusChange = { state in
+            if state == .transmitting { connected.signal() }
+            if state == .reconnecting { retrying.signal() }
+        }
+        var attempts = 0
+        try dmx.start(framesPerSecond: 40, autoReconnect: true) {
+            attempts += 1
+            switch attempts {
+            case 1: throw DMXError.serial("open", ENOENT)
+            case 2: return SerialPort(owning: first.slave)
+            case 3: return SerialPort(owning: second.slave)
+            default: throw DMXError.invalidPort
+            }
+        }
+        XCTAssertEqual(retrying.wait(timeout: .now() + 1), .success)
+        XCTAssertNotNil(dmx.lastError)
+        try dmx.set([12, 23])
+        XCTAssertEqual(try readFrame(first.master)[1...2], [12, 23])
+        XCTAssertEqual(connected.wait(timeout: .now() + 1), .success)
+        XCTAssertNil(dmx.lastError)
+        Darwin.close(first.master)
+        XCTAssertEqual(retrying.wait(timeout: .now() + 1), .success)
+        try dmx.set(channel: 1, value: 51)
+        dmx.blackout = true
+        XCTAssertEqual(try readFrame(second.master), [UInt8](repeating: 0, count: 513))
+        XCTAssertEqual(connected.wait(timeout: .now() + 1), .success)
+        dmx.blackout = false
+        var expected = [UInt8](repeating: 0, count: 513)
+        expected[1...2] = [51, 23]
+        try expectFrame(expected, from: second.master)
+        try dmx.close()
+    }
+
+    func testWakeReopensBeforeNextFrame() throws {
+        let first = try terminal()
+        let second = try terminal()
+        defer {
+            Darwin.close(first.master)
+            Darwin.close(second.master)
+        }
+        var tick = 0
+        let dmx = OpenDMXUSB(sampleClocks: {
+            var sample = OpenDMXUSB.ClockSample()
+            if tick > 0 { sample.continuous += .seconds(30) }
+            tick += 1
+            return sample
+        })
+        var ports = [first.slave, second.slave].makeIterator()
+        try dmx.start(framesPerSecond: 40, autoReconnect: true) {
+            guard let fd = ports.next() else { throw DMXError.invalidPort }
+            return SerialPort(owning: fd)
+        }
+        _ = try readFrame(first.master)
+        _ = try readFrame(second.master)
+        try dmx.close()
+    }
+
+    func testCloseCancelsPendingRetryEvenWhenFinalBlackoutFails() throws {
+        let dmx = OpenDMXUSB()
+        let retried = DispatchSemaphore(value: 0)
+        var first = true
+        try dmx.start(framesPerSecond: 40, autoReconnect: true) {
+            if !first { retried.signal() }
+            first = false
+            throw DMXError.serial("open", EBUSY)
+        }
+        XCTAssertEqual(dmx.status, .reconnecting)
+        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.other")) {
+            XCTAssertEqual($0 as? DMXError, .alreadyOpen)
+        }
+        XCTAssertThrowsError(try dmx.close(blackout: true))
+        XCTAssertEqual(dmx.status, .closed)
+        XCTAssertNil(dmx.lastError)
+        XCTAssertEqual(retried.wait(timeout: .now() + 0.65), .timedOut)
+        XCTAssertEqual(dmx.status, .closed)
+    }
+
+    func testAutomaticPortSelectionRequiresMatchingFTDIIdentity() throws {
+        let dmx = OpenDMXUSB()
+        XCTAssertThrowsError(try dmx.open(port: "/dev/cu.bluetooth", autoReconnect: true))
+        let path = "/dev/cu.usbserial-" + UUID().uuidString
+        let device = try USBDevice(path: path)
+        XCTAssertTrue(device.matches(vendor: 0x0403, product: 0x6001, serial: device.serial))
+        XCTAssertFalse(device.matches(vendor: 0x0403, product: 0x6001, serial: "OTHER"))
+        XCTAssertFalse(device.matches(vendor: 0x0403, product: 0x6010, serial: device.serial))
+        try dmx.open(port: path, autoReconnect: true)
+        XCTAssertEqual(dmx.status, .reconnecting)
+        try dmx.close()
+        XCTAssertEqual(dmx.status, .closed)
     }
 }
